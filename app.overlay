@@ -1,0 +1,18 @@
+/* Wake up Port 1 so D0 can be used as CS */
+&gpio1 { status = "okay"; };
+
+&xiao_spi {
+    status = "okay";
+    
+    /* THE FIX: CS is now on D0 (P1.04), safely away from the SAMD11 chip */
+    cs-gpios = <&gpio1 4 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>; 
+
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    my_accelerometer: iis3dwb@0 {
+        compatible = "vnd,spi-device"; 
+        reg = <0>;
+        spi-max-frequency = <4000000>; 
+    };
+};
