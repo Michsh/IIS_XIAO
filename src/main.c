@@ -1,10 +1,15 @@
 #include <stdio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/spi.h>
+#include <zephyr/drivers/gpio.h>
 
-/* --- Winning Hardware Setup --- */
+/* --- Hardware Setup --- */
 #define ACCEL_NODE DT_NODELABEL(my_accelerometer)
 static const struct spi_dt_spec spi_dev = SPI_DT_SPEC_GET(ACCEL_NODE, SPI_WORD_SET(8) | SPI_TRANSFER_MSB, 0);
+
+/* --- LED Setup --- */
+#define LED0_NODE DT_ALIAS(led0)
+static const struct gpio_dt_spec led = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
 
 /* --- STMicroelectronics Registers --- */
 #define IIS3D_WHO_AM_I           0x0F
@@ -23,7 +28,7 @@ static const struct spi_dt_spec spi_dev = SPI_DT_SPEC_GET(ACCEL_NODE, SPI_WORD_S
 uint8_t read_register(uint8_t reg) {
     uint8_t reg_addr = reg | 0x80;
     uint8_t tx_buffer[2] = {reg_addr, 0x00};
-    uint8_t rx_buffer[2] = {0xFF, 0xFF}; 
+    uint8_t rx_buffer[2] = {0x00, 0x00};
 
     struct spi_buf tx_buf = {.buf = tx_buffer, .len = 2};
     struct spi_buf rx_buf = {.buf = rx_buffer, .len = 2};
@@ -57,9 +62,18 @@ void read_any_into(uint8_t reg, uint8_t* buffer, int length) {
     spi_transceive_dt(&spi_dev, &tx, &rx);
 }
 
+/* --- Global Tracker for Lost Data --- */
+int fifo_overflow_count = 0;
+
 int read_IIS_AvailableSamples() {    
     uint8_t status[2];
     read_any_into(IIS3D_FIFO_STATUS_BASE, status, 2);
+    
+    /* THE PICO OVERFLOW CHECK: Bit 6 (0x40) of FIFO_STATUS2 is the Overflow Flag */
+    if (status[1] & 0x40) {
+        fifo_overflow_count++;
+    }
+    
     return status[0] + ((status[1] & 0x03) << 8);
 }
 
@@ -67,11 +81,18 @@ int read_IIS_AvailableSamples() {
 #define MAX_SAMPLES 26667
 uint8_t csv_samples[MAX_SAMPLES * 6];
 
+/* NUMĂRUL MAGIC DMA: 36 sample-uri */
+#define DMA_MAX_CHUNK 36
+uint8_t raw_burst[DMA_MAX_CHUNK * 7];
+
 /* --- Main Logic --- */
 int main(void)
 {   
-    /* Wait 10 seconds to give you time to run the 'cat' command in terminal */
-    k_msleep(10000); 
+    if (device_is_ready(led.port)) {
+        gpio_pin_configure_dt(&led, GPIO_OUTPUT_INACTIVE); 
+    }
+
+    k_msleep(5000); 
 
     if (!spi_is_ready_dt(&spi_dev)) {
         printf("ERROR: SPI device not ready!\n");
@@ -80,14 +101,12 @@ int main(void)
 
     uint8_t who_am_i = read_register(IIS3D_WHO_AM_I);
     if (who_am_i != 0x7B) {
-        printf("ERROR: IIS3DWB Not Found! Received: 0x%02X\n", who_am_i);
+        printf("ERROR: IIS3DWB Not Found!\n");
         return 0;
     }
-    printf("\n========================================\n");
-    printf("SUCCESS! Sensor responded with 0x7B.\n");
-    printf("Starting a single recording cycle...\n");
+    printf("SUCCESS! Sensor responded with 0x7B. Starting recording...\n");
 
-    /* 1. Setup Sensor */
+    /* Setup Sensor */
     write_register(IIS3D_CTRL1_XL, 0x00);         
     write_register(IIS3D_FIFO_CTRL3, 0x0A);       
     write_register(IIS3D_FIFO_CTRL4, 0x01);       
@@ -96,24 +115,29 @@ int main(void)
     write_register(IIS3D_INT2_CTRL, 0x01);        
     write_register(IIS3D_CTRL3_C, 0x44);          
     
-    /* 2. Start Sensor */
     write_register(IIS3D_CTRL1_XL, 0xA0 | IIS3D_G_CODE); 
     
-    /* Clear the FIFO */
+    printf("\nRecording silently at max speed for 1 second...\n");
+
+    /* Reset Counters & Golire FIFO */
+    fifo_overflow_count = 0;
     write_register(IIS3D_FIFO_CTRL4, 0x00); 
     write_register(IIS3D_FIFO_CTRL4, 0x01); 
 
-    /* 3. MAXIMUM SPEED SILENT RECORDING (Exactly 1 Second) */
+    /* START ÎNREGISTRARE BRUTĂ */
     int total_samples_saved = 0;
-    uint8_t raw_burst[7 * 50]; 
     uint32_t start_time = k_uptime_get_32();
+    
+    gpio_pin_set_dt(&led, 1);
 
-    printf("Recording up to %d samples...\n", MAX_SAMPLES);
-
-    while ((k_uptime_get_32() - start_time) < 1100 && total_samples_saved < MAX_SAMPLES) {
+    while ((k_uptime_get_32() - start_time) < 1500 && total_samples_saved < MAX_SAMPLES) {
+        
         int samples_in_fifo = read_IIS_AvailableSamples();
-        if (samples_in_fifo > 0) {
-            int chunk = (samples_in_fifo > 50) ? 50 : samples_in_fifo;
+        
+        while (samples_in_fifo > 0 && total_samples_saved < MAX_SAMPLES) {
+            
+            int chunk = (samples_in_fifo > DMA_MAX_CHUNK) ? DMA_MAX_CHUNK : samples_in_fifo;
+            
             read_any_into(IIS3D_FIFO_DATA_OUT_BASE, raw_burst, chunk * 7);
 
             for (int i = 0; i < chunk; i++) {
@@ -128,13 +152,15 @@ int main(void)
                     total_samples_saved++;
                 }
             }
+            samples_in_fifo -= chunk;
         }
     }
 
-    /* Stop Sensor */
+    gpio_pin_set_dt(&led, 0);
+
+    /* Oprim Senzorul */
     write_register(IIS3D_CTRL1_XL, 0x00); 
 
-    /* Determine sensitivity */
     float sensitivity = 0.0f;
     switch(IIS3D_G_CODE) {
         case 0x00: sensitivity = 0.000061f; break; 
@@ -144,7 +170,7 @@ int main(void)
         default:   sensitivity = 0.000061f; break; 
     }
 
-    /* Print Results */
+    /* Print Results & Blink LED */
     printf("\n   X (g),    Y (g),    Z (g)\n");
     for(int i = 0; i < total_samples_saved; i++) {
         int off = i * 6;
@@ -159,13 +185,27 @@ int main(void)
 
         printf("%8.4f, %8.4f, %8.4f\n", x_g, y_g, z_g);
         
-        /* OS Yield to clear UART buffer */
+        if (i % 300 == 0) {
+            gpio_pin_toggle_dt(&led);
+        }
+
         if ((i + 1) % 3 == 0) {
             k_msleep(15); 
         }
     }
 
-    printf("Total Samples: %d\n", total_samples_saved);
+    gpio_pin_set_dt(&led, 0);
+
+    /* THE DIAGNOSTICS REPORT */
+    printf("======================================\n");
+    printf("Total Samples Saved: %d\n", total_samples_saved);
+    printf("FIFO Overflows Detected: %d\n", fifo_overflow_count);
+    
+    if (fifo_overflow_count > 0) {
+        printf("WARNING: SPI is too slow! Sensor bucket overflowed and data was overwritten.\n");
+    } else {
+        printf("SUCCESS: Zero data loss! Perfect SPI sync.\n");
+    }
     printf("Run complete.\n");
 
     return 0;
